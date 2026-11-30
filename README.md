@@ -1,49 +1,50 @@
-# Сервис модерации объявлений
+# Модерация объявлений
 
-Python 3.10+. API разделён на HTTP-обработчик, сервис и репозиторий правил.
-Хранилище не требуется: репозиторий вычисляет результат без сохранения данных.
+FastAPI + PostgreSQL 16. Нужен Python 3.10+.
 
-## Установка и запуск
+## Запуск
 
 ```sh
-cd /Users/viktoria.nam/Desktop/uni/avito/backend
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements-dev.txt
+docker compose up -d --wait
+pgmigrate -d db -t latest migrate
 fastapi dev
 ```
 
-Для запуска без тестов достаточно `requirements.txt`. Swagger UI: http://127.0.0.1:8000/docs.
+Документация API: http://127.0.0.1:8000/docs.
 
-## API
+База по умолчанию: `postgresql://postgres:postgres@localhost:5435/hw`.
+Другое подключение задаётся через `DATABASE_URL`, для мигратора — через `-c`.
+Настройки мигратора лежат в `db/migrations.yml`.
 
-`GET /` возвращает `{"message":"Hello World"}`.
+Если при установке на Mac возникает `library 'ssl' not found`:
 
-`POST /predict` принимает JSON со всеми обязательными полями:
-
-```json
-{
-  "seller_id": 1,
-  "is_verified_seller": false,
-  "item_id": 2,
-  "name": "Стул",
-  "description": "Деревянный стул",
-  "category": 3,
-  "images_qty": 0
-}
+```sh
+ARCHFLAGS="-arch $(uname -m)" LDFLAGS="-L$(brew --prefix openssl@3)/lib" \
+  pip install -r requirements-dev.txt
 ```
 
-Ответ — JSON boolean: `true` означает наличие нарушения, `false` — отсутствие.
-Подтверждённый продавец всегда получает `false`. Неподтверждённый получает
-`true` только при отсутствии изображений.
+## Ручки
 
-Идентификаторы и категория — положительные целые числа, количество изображений —
-неотрицательное целое. Числа и boolean проверяются без преобразования строк;
-текстовые поля должны содержать непробельный текст. Лишние поля запрещены.
+- `GET /` — проверка работы сервиса.
+- `POST /predict` — предсказание по данным объявления и продавца.
+- `POST /simple_predict` — предсказание по `item_id`.
 
-Статусы: 200 — успешное предсказание, 400 — ошибка входных данных (включая
-повреждённый JSON), 500 — внутренняя ошибка предсказания. Внутренние исключения
-логируются, клиенту возвращается общее сообщение.
+```sh
+curl -X POST http://127.0.0.1:8000/simple_predict \
+  -H 'Content-Type: application/json' \
+  -d '{"item_id": 1}'
+```
+
+Ответ: `true`, если продавец не подтверждён и у объявления нет фотографий,
+иначе `false`. Некорректный запрос возвращает 400, отсутствующее объявление —
+404, внутренняя ошибка — 500.
+
+В БД две таблицы: `users` и `items`. Поле `items.seller_id` ссылается на
+`users.id`. Записи создаются через `UserRepository.create` и
+`ItemRepository.create`. Для `/simple_predict` данные получаются одним `JOIN`.
 
 ## Тесты
 
@@ -51,16 +52,11 @@ fastapi dev
 python -m pytest -q
 ```
 
-Проверяются все комбинации правил, обязательность полей, типы, границы,
-некорректный JSON, ошибка бизнес-логики и взаимодействие сервиса с репозиторием.
-
-## GitHub
-
-Для публикации создайте пустой репозиторий в своём GitHub, затем привяжите его:
+С проверкой PostgreSQL:
 
 ```sh
-git remote add origin <URL вашего репозитория>
-git add .
-git commit -m "Implement moderation API and tests"
-git push -u origin main
+TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5435/hw python -m pytest -q
 ```
+
+Без `TEST_DATABASE_URL` тесты с БД пропускаются. Тестовые данные создаются
+фикстурами и откатываются после каждого теста.
