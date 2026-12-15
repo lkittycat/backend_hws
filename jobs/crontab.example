@@ -1,0 +1,2 @@
+# Replace both paths with the absolute paths on the host.
+*/5 * * * * cd /absolute/path/to/backend_hws && /absolute/path/to/backend_hws/.venv/bin/python -m jobs.moderation_monitor >> /absolute/path/to/backend_hws/logs/cron.log 2>&1

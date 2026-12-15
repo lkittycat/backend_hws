@@ -1,8 +1,10 @@
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path
 
+from repositories.tasks import TaskRepository, get_task_repository
+from services.audit import write_prediction
 from repositories.items import ItemRepository, get_item_repository
 from schemas import PredictionRequest, SimplePredictionRequest
 from services.moderation import ModerationService, get_moderation_service
@@ -18,10 +20,13 @@ router = APIRouter()
 )
 def predict(
     item: PredictionRequest,
+    background_tasks: BackgroundTasks,
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
     try:
-        return service.predict(item)
+        result = service.predict(item)
+        background_tasks.add_task(write_prediction, item.item_id, result, '/predict')
+        return result
     except Exception as exc:
         logger.exception("Prediction failed")
         raise HTTPException(status_code=500, detail="Internal server error") from exc
@@ -38,14 +43,34 @@ def predict(
 )
 async def simple_predict(
     request: SimplePredictionRequest,
+    background_tasks: BackgroundTasks,
     repository: Annotated[ItemRepository, Depends(get_item_repository)],
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
     try:
         item = await repository.get_prediction_data(request.item_id)
         if item is not None:
-            return service.predict(item)
+            result = service.predict(item)
+            background_tasks.add_task(write_prediction, request.item_id, result, '/simple_predict')
+            return result
     except Exception as exc:
         logger.exception("Prediction by item ID failed")
         raise HTTPException(status_code=500, detail="Internal server error") from exc
     raise HTTPException(status_code=404, detail="Advertisement not found")
+
+
+@router.post('/async_predict')
+async def async_predict(request: SimplePredictionRequest, repository: Annotated[TaskRepository, Depends(get_task_repository)]):
+    task_id = await repository.create(request.item_id)
+    if task_id is None:
+        raise HTTPException(status_code=404, detail='Advertisement not found')
+    return {'task_id': task_id, 'status': 'pending'}
+
+
+@router.get('/moderation_result/{task_id}')
+async def moderation_result(task_id: Annotated[int, Path(gt=0, le=2147483647)],
+                            repository: Annotated[TaskRepository, Depends(get_task_repository)]):
+    row = await repository.get(task_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail='Task not found')
+    return dict(row)

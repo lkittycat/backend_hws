@@ -103,3 +103,16 @@ async def test_prediction_data_uses_one_join_query(prediction_data):
     assert "JOIN users" in query
     assert "WHERE i.id = $1" in query
     assert item_id == 2
+
+
+def test_audit_log(client, repository, prediction_data, tmp_path, monkeypatch):
+    import json
+    import services.audit as audit
+
+    monkeypatch.setattr(audit, 'AUDIT_PATH', tmp_path / 'predictions.jsonl')
+    repository.get_prediction_data.return_value = prediction_data
+    assert client.post('/simple_predict', json={'item_id': 2}).status_code == 200
+    record = json.loads(audit.AUDIT_PATH.read_text())
+    assert record['item_id'] == 2
+    assert record['result'] is True
+    assert record['endpoint'] == '/simple_predict'
