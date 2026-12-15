@@ -67,7 +67,7 @@ async def process_event(pool, value, service=None):
                 item = await ItemRepository(connection).get_prediction_data(item_id)
                 if item is None:
                     raise PermanentModerationError('Advertisement not found')
-                result = service.predict(item)
+                result = await asyncio.to_thread(service.predict, item)
                 await connection.execute("""UPDATE moderation_results SET status = 'completed', is_violation = $2,
                     error_message = NULL, processed_at = now() WHERE id = $1""", task_id, result)
     except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, asyncio.TimeoutError) as exc:

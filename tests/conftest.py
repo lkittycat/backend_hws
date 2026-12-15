@@ -32,3 +32,27 @@ async def db_connection(migrated_database_url):
     finally:
         await transaction.rollback()
         await connection.close()
+
+
+@pytest.fixture(autouse=True)
+def no_model_delay(monkeypatch):
+    monkeypatch.setattr('services.moderation.time.sleep', lambda _: None)
+
+
+@pytest_asyncio.fixture
+async def redis_cache():
+    from redis.asyncio import Redis
+    from storages.prediction_cache import PredictionCache
+    from uuid import uuid4
+
+    url = os.getenv('TEST_REDIS_URL')
+    if not url:
+        pytest.skip('Set TEST_REDIS_URL to run Redis integration tests')
+    redis = Redis.from_url(url, decode_responses=True)
+    cache = PredictionCache(redis)
+    task_id = str(uuid4())
+    try:
+        yield cache, task_id
+    finally:
+        await cache.delete(task_id)
+        await redis.aclose()

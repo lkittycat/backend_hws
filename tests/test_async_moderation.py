@@ -45,6 +45,7 @@ async def client(setup_data):
         app.dependency_overrides.clear()
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_create_and_result(client, setup_data, db_connection):
     _, item = setup_data
@@ -62,6 +63,7 @@ async def test_create_and_result(client, setup_data, db_connection):
     assert (await client.post('/async_predict', json={'item_id': '1'})).status_code == 400
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_transaction_rolls_back(setup_data, db_connection):
     pool, item = setup_data
@@ -74,6 +76,7 @@ async def test_transaction_rolls_back(setup_data, db_connection):
     assert await db_connection.fetchval('SELECT count(*) FROM moderation_results WHERE item_id = $1', item) == 0
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 async def test_relay_and_duplicate(setup_data, db_connection):
     pool, item = setup_data
@@ -90,6 +93,7 @@ async def test_relay_and_duplicate(setup_data, db_connection):
     assert await db_connection.fetchval('SELECT status FROM moderation_results WHERE id = $1', task) == 'completed'
 
 
+@pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize('errors,attempts,failed', [
     ([worker.TemporaryModerationError('busy'), worker.TemporaryModerationError('busy')], 3, False),
@@ -122,3 +126,46 @@ async def test_retry_and_dlq(setup_data, db_connection, monkeypatch, errors, att
 def test_backoff(monkeypatch, attempt, expected):
     monkeypatch.setattr(worker.random, 'uniform', lambda low, high: high)
     assert worker.backoff_delay(attempt) == expected + worker.JITTER
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_close_removes_results_and_invalidates_cache(setup_data, db_connection):
+    from contextlib import asynccontextmanager
+
+    class FakeCache:
+        delete = AsyncMock()
+
+        @asynccontextmanager
+        async def lock(self, task_id):
+            yield
+
+    pool, item = setup_data
+    cache = FakeCache()
+    repository = TaskRepository(pool, cache)
+    first = await repository.create(item)
+    second = await repository.create(item)
+    assert await repository.close_item(item)
+    assert await db_connection.fetchval('SELECT is_closed FROM items WHERE id = $1', item)
+    assert await db_connection.fetchval('SELECT count(*) FROM moderation_results WHERE item_id = $1', item) == 0
+    assert {call.args[0] for call in cache.delete.await_args_list} == {first, second}
+    assert await repository.create(item) is None
+    assert not await repository.close_item(2147483647)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_close_invalidates_real_redis(setup_data, db_connection, redis_cache):
+    pool, item = setup_data
+    cache, _ = redis_cache
+    repository = TaskRepository(pool, cache)
+    task = await repository.create(item)
+    await db_connection.execute("UPDATE moderation_results SET status = 'completed', is_violation = true WHERE id = $1", task)
+    try:
+        assert (await repository.get(task))['is_violation'] is True
+        assert await cache.get(task) is not None
+        assert await repository.close_item(item)
+        assert await cache.get(task) is None
+        assert await repository.get(task) is None
+    finally:
+        await cache.delete(task)

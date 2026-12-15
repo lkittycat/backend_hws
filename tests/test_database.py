@@ -8,7 +8,7 @@ from repositories.items import ItemRepository, get_item_repository
 from repositories.users import UserRepository
 from schemas import ItemCreate, UserCreate
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 
 
 @pytest.fixture

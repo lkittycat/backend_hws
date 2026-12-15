@@ -3,3 +3,4 @@ asyncpg>=0.30,<1
 psycopg2-binary>=2.9,<3
 yandex-pgmigrate>=1.0,<2
 aiokafka>=0.10,<1
+redis>=5,<7

@@ -2,6 +2,7 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path
+from starlette.concurrency import run_in_threadpool
 
 from repositories.tasks import TaskRepository, get_task_repository
 from services.audit import write_prediction
@@ -50,7 +51,7 @@ async def simple_predict(
     try:
         item = await repository.get_prediction_data(request.item_id)
         if item is not None:
-            result = service.predict(item)
+            result = await run_in_threadpool(service.predict, item)
             background_tasks.add_task(write_prediction, request.item_id, result, '/simple_predict')
             return result
     except Exception as exc:
@@ -74,3 +75,10 @@ async def moderation_result(task_id: Annotated[int, Path(gt=0, le=2147483647)],
     if row is None:
         raise HTTPException(status_code=404, detail='Task not found')
     return dict(row)
+
+
+@router.post('/close')
+async def close(request: SimplePredictionRequest, repository: Annotated[TaskRepository, Depends(get_task_repository)]):
+    if not await repository.close_item(request.item_id):
+        raise HTTPException(status_code=404, detail='Advertisement not found')
+    return {'item_id': request.item_id, 'is_closed': True}
