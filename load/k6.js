@@ -1,11 +1,12 @@
 import http from 'k6/http';
 import { check } from 'k6';
 import { SharedArray } from 'k6/data';
-import { Rate } from 'k6/metrics';
+import { Rate, Trend } from 'k6/metrics';
 
 const items = new SharedArray('items', () => JSON.parse(open('./items.json')));
 const serverErrors = new Rate('server_errors');
 const slowRequests = new Rate('slow_requests');
+const successfulLatency = new Trend('successful_request_duration', true);
 const rate = Number(__ENV.RATE || 20);
 const maxVUs = Number(__ENV.MAX_VUS || Math.max(200, rate));
 export const options = {
@@ -13,6 +14,7 @@ export const options = {
     predict: {
       executor: 'constant-arrival-rate',
       rate, timeUnit: '1s', duration: __ENV.DURATION || '2m',
+      gracefulStop: __ENV.GRACEFUL_STOP || '30s',
       preAllocatedVUs: Math.min(maxVUs, Number(__ENV.VUS || Math.max(50, Math.ceil(rate * .5)))),
       maxVUs,
     },
@@ -33,4 +35,5 @@ export default function () {
   serverErrors.add(response.status === 0 || response.status >= 500);
   slowRequests.add(response.status === 0 || response.timings.duration >= 500);
   check(response, { 'status 200': (r) => r.status === 200 });
+  if (response.status === 200) successfulLatency.add(response.timings.duration);
 }

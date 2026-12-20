@@ -9,6 +9,8 @@ http_requests = Counter('http_requests_total', 'HTTP requests', ['method', 'path
 http_duration = Histogram('http_request_duration_seconds', 'HTTP response latency', ['method', 'path'], buckets=BUCKETS)
 http_in_flight = Gauge('http_in_flight_requests', 'Active HTTP requests')
 model_predictions = Counter('model_predictions_total', 'Model outcomes', ['result'])
+model_in_flight = Gauge('model_in_flight', 'Active synchronous model calls')
+model_rejected = Counter('model_rejected_total', 'Synchronous calls rejected by model bulkhead')
 model_duration = Histogram('model_prediction_duration_seconds', 'Model latency', buckets=BUCKETS)
 cache_requests = Counter('cache_requests_total', 'Cache lookups and errors', ['result'])
 moderation_messages = Counter('moderation_messages_total', 'Message outcomes', ['status'])

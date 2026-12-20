@@ -9,7 +9,8 @@ from repositories.tasks import TaskRepository, get_task_repository
 from services.audit import write_prediction
 from repositories.items import ItemRepository, get_item_repository
 from schemas import PredictionRequest, SimplePredictionRequest
-from services.moderation import ModerationService, get_moderation_service, predict_with_timeout
+from services.moderation import ModerationService, get_moderation_service
+from services.bulkhead import ModelBulkhead, ModelOverloaded, get_model_bulkhead
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -24,14 +25,15 @@ async def predict(
     item: PredictionRequest,
     background_tasks: BackgroundTasks,
     service: Annotated[ModerationService, Depends(get_moderation_service)],
+    bulkhead: Annotated[ModelBulkhead, Depends(get_model_bulkhead)],
 ) -> bool:
     try:
-        result = await predict_with_timeout(service, item)
+        result = await bulkhead.predict(service, item)
         background_tasks.add_task(write_prediction, item.item_id, result, '/predict')
         return result
     except TimeoutError as exc:
         raise HTTPException(status_code=503, detail='Model timed out; use /async_predict for a result') from exc
-    except DatabaseUnavailable:
+    except (DatabaseUnavailable, ModelOverloaded):
         raise
     except Exception as exc:
         logger.exception("Prediction failed")
@@ -54,6 +56,7 @@ async def simple_predict(
     repository: Annotated[ItemRepository, Depends(get_item_repository)],
     cache: Annotated[object, Depends(get_prediction_cache)],
     service: Annotated[ModerationService, Depends(get_moderation_service)],
+    bulkhead: Annotated[ModelBulkhead, Depends(get_model_bulkhead)],
 ) -> bool:
     try:
         item = await repository.get_prediction_data(request.item_id)
@@ -62,13 +65,13 @@ async def simple_predict(
             # was unavailable during invalidation. Fingerprint prevents stale edits.
             result = await cache.get_prediction(item)
             if result is None:
-                result = await predict_with_timeout(service, item)
+                result = await bulkhead.predict(service, item)
                 await cache.set_prediction(item, result)
             background_tasks.add_task(write_prediction, request.item_id, result, '/simple_predict')
             return result
     except TimeoutError as exc:
         raise HTTPException(status_code=503, detail='Model timed out; use /async_predict for a result') from exc
-    except DatabaseUnavailable:
+    except (DatabaseUnavailable, ModelOverloaded):
         raise
     except Exception as exc:
         logger.exception("Prediction by item ID failed")

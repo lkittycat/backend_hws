@@ -1,8 +1,12 @@
 import json
+import logging
 from contextlib import AsyncExitStack
 from uuid import uuid4
 
 from fastapi import Request
+from tracing import trace_id, normalize_trace_id
+
+logger = logging.getLogger(__name__)
 
 
 class TaskRepository:
@@ -20,12 +24,16 @@ class TaskRepository:
                     "INSERT INTO moderation_results (item_id, status) VALUES ($1, 'pending') RETURNING id, created_at", item_id
                 )
                 event_id = uuid4()
+                current_trace = trace_id.get()
+                if current_trace == '-':
+                    current_trace = normalize_trace_id(None)
                 payload = {'event_id': str(event_id), 'task_id': row['id'], 'item_id': item_id,
-                           'created_at': row['created_at'].isoformat()}
+                           'created_at': row['created_at'].isoformat(), 'trace_id': current_trace}
                 await connection.execute(
-                    'INSERT INTO outbox (event_id, topic, key, payload) VALUES ($1, $2, $3, $4::jsonb)',
-                    event_id, 'moderation.requests', str(item_id), json.dumps(payload),
+                    'INSERT INTO outbox (event_id, topic, key, payload, trace_id) VALUES ($1, $2, $3, $4::jsonb, $5)',
+                    event_id, 'moderation.requests', str(item_id), json.dumps(payload), current_trace,
                 )
+                logger.info('Moderation task added to outbox', extra={'event_id': str(event_id), 'task_id': row['id']})
                 return row['id']
 
     async def get(self, task_id):

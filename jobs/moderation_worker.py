@@ -15,6 +15,7 @@ from prometheus_client import start_http_server
 from repositories.items import ItemRepository
 from repositories.moderation import ModerationRepository
 from services.moderation import ModerationService, predict_with_timeout, ModelError
+from tracing import trace_id, normalize_trace_id, configure_logging
 
 logger = logging.getLogger(__name__)
 TOPIC = 'moderation.requests'
@@ -87,6 +88,7 @@ async def process_event(pool, value, service=None):
             if created_at is not None:
                 moderation_messages.labels('completed').inc()
                 moderation_e2e.observe(max(0, (datetime.now(timezone.utc) - created_at).total_seconds()))
+                logger.info('Moderation result saved', extra={'task_id': task_id, 'event_id': str(event_id)})
             else:
                 moderation_messages.labels('duplicate').inc()
     except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError, ModelError, DatabaseUnavailable) as exc:
@@ -94,6 +96,27 @@ async def process_event(pool, value, service=None):
 
 
 async def handle_with_retry(pool, message, producer, service=None):
+    headers = dict(getattr(message, 'headers', None) or [])
+    incoming_trace = headers.get('trace_id')
+    if not incoming_trace:
+        try:
+            payload = json.loads(message.value)
+            incoming_trace = payload.get('trace_id') if isinstance(payload, dict) else None
+        except (ValueError, UnicodeDecodeError):
+            pass
+    token = trace_id.set(normalize_trace_id(incoming_trace))
+    try:
+        logger.info('Kafka message received')
+        await _handle_with_retry(pool, message, producer, service)
+        logger.info('Kafka message handled')
+    except Exception:
+        logger.exception('Kafka message handling failed')
+        raise
+    finally:
+        trace_id.reset(token)
+
+
+async def _handle_with_retry(pool, message, producer, service=None):
     attempts = 0
     while True:
         attempts += 1
@@ -103,6 +126,7 @@ async def handle_with_retry(pool, message, producer, service=None):
         except TemporaryModerationError as exc:
             if attempts < 3:
                 moderation_retries.inc()
+                logger.warning('Temporary moderation error; retrying', extra={'attempt': attempts})
                 await asyncio.sleep(backoff_delay(attempts - 1))
                 continue
             error = exc
@@ -122,7 +146,9 @@ async def handle_with_retry(pool, message, producer, service=None):
     payload = {'original_message': original, 'error_type': type(error).__name__, 'error_message': str(error),
                'attempts': attempts, 'time': datetime.now(timezone.utc).isoformat(),
                'topic': message.topic, 'partition': message.partition, 'offset': message.offset}
-    await producer.send_and_wait(DLQ, key=message.key, value=json.dumps(payload).encode())
+    await producer.send_and_wait(DLQ, key=message.key, value=json.dumps(payload).encode(),
+                                headers=[('trace_id', trace_id.get().encode())])
+    logger.warning('Moderation message sent to DLQ', extra={'task_id': task_id})
     moderation_dlq.inc()
     if task_id is not None:
         async with pool.acquire() as connection:
@@ -160,5 +186,5 @@ async def main():
 
 
 if __name__ == '__main__':
-    logging.basicConfig(level=logging.INFO)
+    configure_logging()
     asyncio.run(main())

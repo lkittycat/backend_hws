@@ -9,6 +9,7 @@ from aiokafka import AIOKafkaProducer
 from database import DEFAULT_DATABASE_URL, BoundedPool
 from metrics import outbox_unpublished, outbox_oldest_age
 from prometheus_client import start_http_server
+from tracing import trace_id, normalize_trace_id, configure_logging
 
 logger = logging.getLogger(__name__)
 
@@ -16,12 +17,21 @@ logger = logging.getLogger(__name__)
 async def publish_batch(pool, producer):
     async with pool.acquire() as connection:
         async with connection.transaction():
-            rows = await connection.fetch('''SELECT event_id, topic, key, payload FROM outbox
+            rows = await connection.fetch('''SELECT event_id, topic, key, payload, trace_id FROM outbox
                 WHERE published_at IS NULL ORDER BY created_at, event_id
                 LIMIT 100 FOR UPDATE SKIP LOCKED''')
             for row in rows:
-                await producer.send_and_wait(row['topic'], key=row['key'].encode(), value=row['payload'].encode())
-                await connection.execute('UPDATE outbox SET published_at = now() WHERE event_id = $1', row['event_id'])
+                token = trace_id.set(normalize_trace_id(row['trace_id']))
+                try:
+                    await producer.send_and_wait(row['topic'], key=row['key'].encode(), value=row['payload'].encode(),
+                                                headers=[('trace_id', trace_id.get().encode())])
+                    await connection.execute('UPDATE outbox SET published_at = now() WHERE event_id = $1', row['event_id'])
+                    logger.info('Outbox event published to Kafka', extra={'event_id': str(row['event_id'])})
+                except Exception:
+                    logger.exception('Outbox publication failed', extra={'event_id': str(row['event_id'])})
+                    raise
+                finally:
+                    trace_id.reset(token)
             return len(rows)
 
 
@@ -73,5 +83,5 @@ async def main():
 
 
 if __name__ == '__main__':
-    logging.basicConfig(level=logging.INFO)
+    configure_logging()
     asyncio.run(main())

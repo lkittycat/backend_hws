@@ -58,6 +58,8 @@ class BoundedPool:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from services.bulkhead import ModelBulkhead
+    app.state.model_bulkhead = ModelBulkhead(settings.model_max_concurrency, settings.model_queue_timeout_s)
     pool = await asyncpg.create_pool(
         os.getenv('DATABASE_URL', DEFAULT_DATABASE_URL), min_size=0, max_size=10,
         timeout=1, command_timeout=1,

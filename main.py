@@ -12,10 +12,22 @@ from fastapi.responses import JSONResponse
 
 from database import lifespan
 from routers.predict import router
+from services.bulkhead import ModelBulkhead, ModelOverloaded
+from settings import settings
+from tracing import TraceMiddleware, configure_logging
+
+configure_logging()
 
 app = FastAPI(title="Advertisement moderation API", lifespan=lifespan)
 app.include_router(router)
 app.add_middleware(MetricsMiddleware)
+app.add_middleware(TraceMiddleware)
+app.state.model_bulkhead = ModelBulkhead(settings.model_max_concurrency, settings.model_queue_timeout_s)
+
+
+@app.exception_handler(ModelOverloaded)
+async def model_overloaded(request: Request, exc: ModelOverloaded):
+    return JSONResponse(status_code=503, content={'detail': str(exc)}, headers={'Retry-After': '1'})
 
 
 @app.exception_handler(RequestValidationError)
