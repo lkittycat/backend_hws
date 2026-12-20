@@ -2,13 +2,14 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path
-from starlette.concurrency import run_in_threadpool
+from database import DatabaseUnavailable
+from storages.prediction_cache import get_prediction_cache
 
 from repositories.tasks import TaskRepository, get_task_repository
 from services.audit import write_prediction
 from repositories.items import ItemRepository, get_item_repository
 from schemas import PredictionRequest, SimplePredictionRequest
-from services.moderation import ModerationService, get_moderation_service
+from services.moderation import ModerationService, get_moderation_service, predict_with_timeout
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -17,17 +18,21 @@ router = APIRouter()
 @router.post(
     "/predict",
     response_model=bool,
-    responses={400: {"description": "Invalid request"}, 500: {"description": "Prediction failed"}},
+    responses={400: {"description": "Invalid request"}, 500: {"description": "Prediction failed"}, 503: {"description": "Model timeout"}},
 )
-def predict(
+async def predict(
     item: PredictionRequest,
     background_tasks: BackgroundTasks,
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
     try:
-        result = service.predict(item)
+        result = await predict_with_timeout(service, item)
         background_tasks.add_task(write_prediction, item.item_id, result, '/predict')
         return result
+    except TimeoutError as exc:
+        raise HTTPException(status_code=503, detail='Model timed out; use /async_predict for a result') from exc
+    except DatabaseUnavailable:
+        raise
     except Exception as exc:
         logger.exception("Prediction failed")
         raise HTTPException(status_code=500, detail="Internal server error") from exc
@@ -40,20 +45,31 @@ def predict(
         400: {"description": "Invalid request"},
         404: {"description": "Advertisement not found"},
         500: {"description": "Prediction failed"},
+        503: {"description": "Model timeout or PostgreSQL unavailable"},
     },
 )
 async def simple_predict(
     request: SimplePredictionRequest,
     background_tasks: BackgroundTasks,
     repository: Annotated[ItemRepository, Depends(get_item_repository)],
+    cache: Annotated[object, Depends(get_prediction_cache)],
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
     try:
         item = await repository.get_prediction_data(request.item_id)
         if item is not None:
-            result = await run_in_threadpool(service.predict, item)
+            # Check the DB first so closing an item takes effect even if Redis
+            # was unavailable during invalidation. Fingerprint prevents stale edits.
+            result = await cache.get_prediction(item)
+            if result is None:
+                result = await predict_with_timeout(service, item)
+                await cache.set_prediction(item, result)
             background_tasks.add_task(write_prediction, request.item_id, result, '/simple_predict')
             return result
+    except TimeoutError as exc:
+        raise HTTPException(status_code=503, detail='Model timed out; use /async_predict for a result') from exc
+    except DatabaseUnavailable:
+        raise
     except Exception as exc:
         logger.exception("Prediction by item ID failed")
         raise HTTPException(status_code=500, detail="Internal server error") from exc

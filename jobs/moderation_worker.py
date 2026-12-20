@@ -9,10 +9,12 @@ from uuid import UUID
 import asyncpg
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 
-from database import DEFAULT_DATABASE_URL
+from database import DEFAULT_DATABASE_URL, BoundedPool, DatabaseUnavailable
+from metrics import moderation_messages, moderation_retries, moderation_dlq, moderation_e2e
+from prometheus_client import start_http_server
 from repositories.items import ItemRepository
 from repositories.moderation import ModerationRepository
-from services.moderation import ModerationService
+from services.moderation import ModerationService, predict_with_timeout, ModelError
 
 logger = logging.getLogger(__name__)
 TOPIC = 'moderation.requests'
@@ -52,25 +54,42 @@ async def process_event(pool, value, service=None):
     event_id, task_id, item_id = parse_event(value)
     service = service or ModerationService(ModerationRepository())
     try:
+        # Read and release the connection before waiting for the model. Recheck
+        # deduplication and task state in the final atomic transaction.
+        async with pool.acquire() as connection:
+            if await connection.fetchval('SELECT 1 FROM processed_events WHERE event_id = $1', event_id):
+                moderation_messages.labels('duplicate').inc()
+                return
+            task = await connection.fetchrow('SELECT item_id, status FROM moderation_results WHERE id = $1', task_id)
+            if task is None or task['item_id'] != item_id:
+                raise PermanentModerationError('Task not found or item does not match')
+            if task['status'] != 'pending':
+                moderation_messages.labels('duplicate').inc()
+                return
+            item = await ItemRepository(connection).get_prediction_data(item_id)
+            if item is None:
+                raise PermanentModerationError('Advertisement not found')
+        result = await predict_with_timeout(service, item)
         async with pool.acquire() as connection:
             async with connection.transaction():
                 inserted = await connection.fetchval('''INSERT INTO processed_events (event_id) VALUES ($1)
                     ON CONFLICT DO NOTHING RETURNING event_id''', event_id)
                 if inserted is None:
-                    logger.info('Skipping duplicate event %s', event_id)
+                    moderation_messages.labels('duplicate').inc()
                     return
-                task = await connection.fetchrow('SELECT item_id, status FROM moderation_results WHERE id = $1 FOR UPDATE', task_id)
-                if task is None or task['item_id'] != item_id:
-                    raise PermanentModerationError('Task not found or item does not match')
-                if task['status'] != 'pending':
-                    return
-                item = await ItemRepository(connection).get_prediction_data(item_id)
-                if item is None:
-                    raise PermanentModerationError('Advertisement not found')
-                result = await asyncio.to_thread(service.predict, item)
-                await connection.execute("""UPDATE moderation_results SET status = 'completed', is_violation = $2,
-                    error_message = NULL, processed_at = now() WHERE id = $1""", task_id, result)
-    except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, asyncio.TimeoutError) as exc:
+                # /close uses the same item lock: a result cannot reappear after closure.
+                active = await connection.fetchval('SELECT id FROM items WHERE id = $1 AND NOT is_closed FOR UPDATE', item_id)
+                if active is None:
+                    raise PermanentModerationError('Advertisement closed')
+                created_at = await connection.fetchval("""UPDATE moderation_results SET status = 'completed', is_violation = $2,
+                    error_message = NULL, processed_at = now() WHERE id = $1 AND status = 'pending'
+                    RETURNING created_at""", task_id, result)
+            if created_at is not None:
+                moderation_messages.labels('completed').inc()
+                moderation_e2e.observe(max(0, (datetime.now(timezone.utc) - created_at).total_seconds()))
+            else:
+                moderation_messages.labels('duplicate').inc()
+    except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError, ModelError, DatabaseUnavailable) as exc:
         raise TemporaryModerationError(str(exc)) from exc
 
 
@@ -83,6 +102,7 @@ async def handle_with_retry(pool, message, producer, service=None):
             return
         except TemporaryModerationError as exc:
             if attempts < 3:
+                moderation_retries.inc()
                 await asyncio.sleep(backoff_delay(attempts - 1))
                 continue
             error = exc
@@ -103,17 +123,21 @@ async def handle_with_retry(pool, message, producer, service=None):
                'attempts': attempts, 'time': datetime.now(timezone.utc).isoformat(),
                'topic': message.topic, 'partition': message.partition, 'offset': message.offset}
     await producer.send_and_wait(DLQ, key=message.key, value=json.dumps(payload).encode())
+    moderation_dlq.inc()
     if task_id is not None:
         async with pool.acquire() as connection:
             await connection.execute("""UPDATE moderation_results SET status = 'failed', error_message = $3,
                 processed_at = now() WHERE id = $1 AND item_id = $2 AND status = 'pending'""", task_id, item_id, str(error))
 
+    moderation_messages.labels('failed').inc()
+
 
 async def main():
+    start_http_server(8001)
     while True:
         pool = consumer = producer = None
         try:
-            pool = await asyncpg.create_pool(os.getenv('DATABASE_URL', DEFAULT_DATABASE_URL))
+            pool = BoundedPool(await asyncpg.create_pool(os.getenv('DATABASE_URL', DEFAULT_DATABASE_URL), min_size=0, max_size=10, timeout=1, command_timeout=1))
             servers = os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'localhost:9092')
             producer = AIOKafkaProducer(bootstrap_servers=servers)
             consumer = AIOKafkaConsumer(TOPIC, bootstrap_servers=servers, group_id='moderation-worker',

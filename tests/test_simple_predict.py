@@ -16,6 +16,9 @@ def repository():
 
 @pytest.fixture
 def client(repository):
+    from storages.prediction_cache import get_prediction_cache
+    from types import SimpleNamespace
+    app.dependency_overrides[get_prediction_cache] = lambda: SimpleNamespace(get_prediction=AsyncMock(return_value=None), set_prediction=AsyncMock())
     app.dependency_overrides[get_item_repository] = lambda: repository
     try:
         with TestClient(app) as client:

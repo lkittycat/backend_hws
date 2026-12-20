@@ -1,4 +1,7 @@
 import os
+from dataclasses import replace
+
+from settings import settings
 import subprocess
 import sys
 from pathlib import Path
@@ -36,7 +39,7 @@ async def db_connection(migrated_database_url):
 
 @pytest.fixture(autouse=True)
 def no_model_delay(monkeypatch):
-    monkeypatch.setattr('services.moderation.time.sleep', lambda _: None)
+    monkeypatch.setattr('services.moderation.settings', replace(settings, model_delay_min_s=0, model_delay_max_s=0))
 
 
 @pytest_asyncio.fixture

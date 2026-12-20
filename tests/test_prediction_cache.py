@@ -22,6 +22,7 @@ class FakeCache:
 async def test_cache_hit_skips_database():
     result = {'task_id': 3, 'status': 'completed', 'is_violation': True, 'error_message': None}
     pool = AsyncMock()
+    pool.fetchval.return_value = 1
     cache = FakeCache(result)
     assert await TaskRepository(pool, cache).get(3) == result
     cache.get.assert_awaited_once_with(3)

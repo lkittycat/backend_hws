@@ -65,11 +65,12 @@ def test_repository(verified, images, expected):
     assert ModerationRepository().has_violation(item) is expected
 
 
-def test_service_delegates():
+@pytest.mark.asyncio
+async def test_service_delegates():
     repository = Mock(spec=ModerationRepository)
     repository.has_violation.return_value = True
     item = PredictionRequest(**PAYLOAD)
-    assert ModerationService(repository).predict(item) is True
+    assert await ModerationService(repository).predict(item) is True
     repository.has_violation.assert_called_once_with(item)
 
 

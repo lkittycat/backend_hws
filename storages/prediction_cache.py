@@ -1,10 +1,16 @@
+import hashlib
 import json
+import logging
 from contextlib import asynccontextmanager
 
+from fastapi import Request
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 
-# Completed results rarely change; one hour limits memory use and bounds recovery
-# from unexpected missed invalidations. Closing an item invalidates immediately.
+from metrics import cache_requests
+from settings import settings
+
+logger = logging.getLogger(__name__)
 CACHE_TTL_SECONDS = 3600
 
 
@@ -16,19 +22,71 @@ class PredictionCache:
     def key(task_id: int) -> str:
         return f'moderation:result:{task_id}'
 
+    async def _get(self, key):
+        try:
+            value = await self.redis.get(key)
+            result = json.loads(value) if value is not None else None
+        except (RedisError, OSError, ValueError):
+            logger.warning('Cache read failed', exc_info=True)
+            cache_requests.labels('error').inc()
+            return None
+        cache_requests.labels('hit' if result is not None else 'miss').inc()
+        return result
+
+    async def _set(self, key, result):
+        try:
+            await self.redis.set(key, json.dumps(result), ex=CACHE_TTL_SECONDS)
+        except (RedisError, OSError):
+            logger.warning('Cache write failed', exc_info=True)
+            cache_requests.labels('error').inc()
+
     async def get(self, task_id: int):
-        value = await self.redis.get(self.key(task_id))
-        return json.loads(value) if value is not None else None
+        return await self._get(self.key(task_id))
 
     async def set(self, task_id: int, result: dict):
-        await self.redis.set(self.key(task_id), json.dumps(result), ex=CACHE_TTL_SECONDS)
+        await self._set(self.key(task_id), result)
 
     async def delete(self, task_id: int):
-        await self.redis.delete(self.key(task_id))
+        try:
+            await self.redis.delete(self.key(task_id))
+        except (RedisError, OSError):
+            logger.warning('Cache invalidation failed', exc_info=True)
+            cache_requests.labels('error').inc()
+
+    @staticmethod
+    def prediction_key(item):
+        fingerprint = hashlib.sha256(item.model_dump_json().encode()).hexdigest()
+        return f'moderation:prediction:{item.item_id}:{fingerprint}'
+
+    async def get_prediction(self, item):
+        if not settings.prediction_cache_enabled:
+            return None
+        return await self._get(self.prediction_key(item))
+
+    async def set_prediction(self, item, result):
+        if not settings.prediction_cache_enabled:
+            return
+        await self._set(self.prediction_key(item), result)
 
     @asynccontextmanager
     async def lock(self, task_id: int):
-        # The lock covers cache misses as well as invalidation, so an old database
-        # read cannot repopulate the cache after a close.
-        async with self.redis.lock(f'moderation:lock:{task_id}', timeout=60, blocking_timeout=10):
+        lock = self.redis.lock(f'moderation:lock:{task_id}', timeout=5, blocking_timeout=.15)
+        acquired = False
+        try:
+            acquired = await lock.acquire()
+        except (RedisError, OSError):
+            logger.warning('Cache lock unavailable', exc_info=True)
+            cache_requests.labels('error').inc()
+        try:
             yield
+        finally:
+            if acquired:
+                try:
+                    await lock.release()
+                except (RedisError, OSError):
+                    logger.warning('Cache lock release failed', exc_info=True)
+                    cache_requests.labels('error').inc()
+
+
+def get_prediction_cache(request: Request):
+    return request.app.state.prediction_cache

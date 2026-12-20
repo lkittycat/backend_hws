@@ -22,6 +22,9 @@ class ConnectionPool:
     async def acquire(self):
         yield self.connection
 
+    async def fetchval(self, *args):
+        return await self.connection.fetchval(*args)
+
     async def fetchrow(self, *args):
         return await self.connection.fetchrow(*args)
 

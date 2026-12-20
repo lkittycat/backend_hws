@@ -1,11 +1,14 @@
 import asyncio
 import logging
 import os
+from contextlib import suppress
 
 import asyncpg
 from aiokafka import AIOKafkaProducer
 
-from database import DEFAULT_DATABASE_URL
+from database import DEFAULT_DATABASE_URL, BoundedPool
+from metrics import outbox_unpublished, outbox_oldest_age
+from prometheus_client import start_http_server
 
 logger = logging.getLogger(__name__)
 
@@ -22,11 +25,34 @@ async def publish_batch(pool, producer):
             return len(rows)
 
 
-async def main():
+async def update_outbox_metrics(pool):
+    async with pool.acquire() as connection:
+        row = await connection.fetchrow("""SELECT count(*) AS count,
+            COALESCE(EXTRACT(EPOCH FROM (now() - min(created_at))), 0) AS age
+            FROM outbox WHERE published_at IS NULL""")
+    outbox_unpublished.set(row['count'])
+    outbox_oldest_age.set(max(0, float(row['age'])))
+
+
+async def monitor_outbox(pool):
+    # Keep measuring backlog even while Kafka is down or publishing is blocked.
     while True:
-        pool = producer = None
         try:
-            pool = await asyncpg.create_pool(os.getenv('DATABASE_URL', DEFAULT_DATABASE_URL))
+            await update_outbox_metrics(pool)
+        except Exception:
+            outbox_unpublished.set(float('nan'))
+            outbox_oldest_age.set(float('nan'))
+            logger.exception('Could not measure outbox')
+        await asyncio.sleep(1)
+
+
+async def main():
+    start_http_server(8002)
+    while True:
+        pool = producer = metrics_task = None
+        try:
+            pool = BoundedPool(await asyncpg.create_pool(os.getenv('DATABASE_URL', DEFAULT_DATABASE_URL), min_size=0, max_size=10, timeout=1, command_timeout=1))
+            metrics_task = asyncio.create_task(monitor_outbox(pool))
             producer = AIOKafkaProducer(bootstrap_servers=os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'localhost:9092'))
             await producer.start()
             while True:
@@ -36,6 +62,10 @@ async def main():
             logger.exception('Relay failed; retrying')
             await asyncio.sleep(5)
         finally:
+            if metrics_task:
+                metrics_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await metrics_task
             if producer:
                 await producer.stop()
             if pool:

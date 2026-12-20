@@ -34,7 +34,10 @@ class TaskRepository:
         async with self.cache.lock(task_id):
             result = await self.cache.get(task_id)
             if result is not None:
-                return result
+                # Invalidation may have failed while Redis was down. Verify the
+                # task still exists before serving a cached completed result.
+                exists = await self.pool.fetchval('SELECT 1 FROM moderation_results WHERE id = $1', task_id)
+                return result if exists else None
             row = await self._get_from_database(task_id)
             if row is not None:
                 result = dict(row)

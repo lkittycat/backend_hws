@@ -4,3 +4,4 @@ psycopg2-binary>=2.9,<3
 yandex-pgmigrate>=1.0,<2
 aiokafka>=0.10,<1
 redis>=5,<7
+prometheus-client>=0.21,<1

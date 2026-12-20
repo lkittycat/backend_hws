@@ -1,3 +1,6 @@
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 import asyncpg
 import httpx
 import pytest
@@ -7,6 +10,7 @@ from main import app
 from repositories.items import ItemRepository, get_item_repository
 from repositories.users import UserRepository
 from schemas import ItemCreate, UserCreate
+from storages.prediction_cache import get_prediction_cache
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 
@@ -37,6 +41,7 @@ async def item(db_connection, item_data):
 @pytest_asyncio.fixture
 async def db_client(db_connection):
     app.dependency_overrides[get_item_repository] = lambda: ItemRepository(db_connection)
+    app.dependency_overrides[get_prediction_cache] = lambda: SimpleNamespace(get_prediction=AsyncMock(return_value=None), set_prediction=AsyncMock())
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test",
@@ -55,7 +60,7 @@ async def test_create_user(db_connection, user_data, seller):
 async def test_create_item(db_connection, item_data, item):
     assert item.id > 0
     row = await db_connection.fetchrow("SELECT * FROM items WHERE id = $1", item.id)
-    assert dict(row) == {"id": item.id, **item_data.model_dump()}
+    assert dict(row) == {"id": item.id, "is_closed": False, **item_data.model_dump()}
 
 
 async def test_join_prediction_data(db_connection, seller, item):
@@ -104,3 +109,27 @@ async def test_foreign_key(db_connection, item_data):
 async def test_database_constraints(db_connection, query):
     with pytest.raises(asyncpg.CheckViolationError):
         await db_connection.execute(query)
+
+
+async def test_simple_prediction_uses_real_cache_and_checks_closed_item(db_connection, item, redis_cache):
+    from services.moderation import get_moderation_service
+    cache, _ = redis_cache
+    repository = ItemRepository(db_connection)
+    data = await repository.get_prediction_data(item.id)
+    service = SimpleNamespace(predict=AsyncMock(return_value=False))
+    app.dependency_overrides[get_item_repository] = lambda: repository
+    app.dependency_overrides[get_prediction_cache] = lambda: cache
+    app.dependency_overrides[get_moderation_service] = lambda: service
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+            for _ in range(2):
+                response = await client.post('/simple_predict', json={'item_id': item.id})
+                assert response.status_code == 200
+                assert response.json() is False
+            service.predict.assert_awaited_once()
+            await db_connection.execute('UPDATE items SET is_closed = TRUE WHERE id = $1', item.id)
+            assert (await client.post('/simple_predict', json={'item_id': item.id})).status_code == 404
+            service.predict.assert_awaited_once()
+    finally:
+        app.dependency_overrides.clear()
+        await cache.redis.delete(cache.prediction_key(data))
